@@ -1,5 +1,7 @@
 # SSH Bridge
 
+🔗 官网：[https://sshbridge.zhizhu.ink/](https://sshbridge.zhizhu.ink/)
+
 跨平台 SSH 客户端桌面应用，支持终端连接、SFTP 文件传输、服务器性能监控、代码编辑和服务器笔记。
 
 ## 功能特性
@@ -285,6 +287,11 @@ npm install
 ### 导入
 
 点击"导入"按钮，选择之前导出的 JSON 文件。导入后需要手动编辑服务器重新填写密码。笔记内容和告警配置会一并导入。
+
+## 相关链接
+
+- **官网**：[https://sshbridge.zhizhu.ink/](https://sshbridge.zhizhu.ink/)
+- **下载**：[https://sshbridge.zhizhu.ink/#download](https://sshbridge.zhizhu.ink/#download)
 
 ## 许可证
 
