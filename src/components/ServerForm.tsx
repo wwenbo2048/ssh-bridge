@@ -1,6 +1,6 @@
-import React from 'react';
-import { Modal, Form, Input, InputNumber, Radio, Button } from 'antd';
-import { FolderOpenOutlined } from '@ant-design/icons';
+import React, { useState } from 'react';
+import { Modal, Form, Input, InputNumber, Radio, Button, AutoComplete, message } from 'antd';
+import { FolderOpenOutlined, ApiOutlined, LoadingOutlined } from '@ant-design/icons';
 import { ServerConfig } from '../types';
 
 interface ServerFormProps {
@@ -8,10 +8,13 @@ interface ServerFormProps {
   server: ServerConfig | null;
   onClose: () => void;
   onSave: (server: ServerConfig) => Promise<void>;
+  /** Existing group names for autocomplete suggestions */
+  existingGroups?: string[];
 }
 
-const ServerForm: React.FC<ServerFormProps> = ({ open, server, onClose, onSave }) => {
+const ServerForm: React.FC<ServerFormProps> = ({ open, server, onClose, onSave, existingGroups = [] }) => {
   const [form] = Form.useForm();
+  const [testing, setTesting] = useState(false);
 
   React.useEffect(() => {
     if (open) {
@@ -41,7 +44,33 @@ const ServerForm: React.FC<ServerFormProps> = ({ open, server, onClose, onSave }
     }
   };
 
+  // P1-1: Test connection without saving
+  const handleTestConnection = async () => {
+    try {
+      const values = await form.validateFields();
+      const testServer: ServerConfig = {
+        id: `__test_${Date.now()}`,
+        ...values,
+      };
+      setTesting(true);
+      const result = await window.sshBridge.testConnection(testServer);
+      if (result.success) {
+        message.success(result.message);
+      } else {
+        message.error(result.message);
+      }
+    } catch (err: any) {
+      // Validation error — form will display field errors
+      if (err?.errorFields) return;
+      message.error('测试失败: ' + (err.message || '未知错误'));
+    } finally {
+      setTesting(false);
+    }
+  };
+
   const authType = Form.useWatch('authType', form);
+
+  const groupOptions = existingGroups.map((g) => ({ value: g }));
 
   return (
     <Modal
@@ -49,12 +78,38 @@ const ServerForm: React.FC<ServerFormProps> = ({ open, server, onClose, onSave }
       open={open}
       onCancel={onClose}
       onOk={handleSave}
-      width={500}
+      width={520}
       destroyOnHidden
+      footer={(_, { OkBtn, CancelBtn }) => (
+        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+          <Button
+            icon={testing ? <LoadingOutlined /> : <ApiOutlined />}
+            onClick={handleTestConnection}
+            disabled={testing}
+          >
+            {testing ? '测试中...' : '测试连接'}
+          </Button>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <CancelBtn />
+            <OkBtn />
+          </div>
+        </div>
+      )}
     >
       <Form form={form} layout="vertical" style={{ marginTop: 16 }}>
         <Form.Item name="name" label="服务器名称" rules={[{ required: true, message: '请输入服务器名称' }]}>
           <Input placeholder="例如：我的服务器" />
+        </Form.Item>
+
+        <Form.Item name="group" label="分组" tooltip="可选，用于在服务器列表中分组显示">
+          <AutoComplete
+            placeholder="例如：生产环境、测试环境（留空不分组）"
+            options={groupOptions}
+            filterOption={(input, option) =>
+              (option?.value ?? '').toLowerCase().includes(input.toLowerCase())
+            }
+            allowClear
+          />
         </Form.Item>
 
         <div style={{ display: 'flex', gap: 12 }}>
@@ -121,7 +176,6 @@ const ServerForm: React.FC<ServerFormProps> = ({ open, server, onClose, onSave }
               <Button type="text" size="small" icon={<FolderOpenOutlined />} onClick={async () => {
                 const paths = await window.sshBridge.selectFile();
                 if (paths && paths.length > 0) {
-                  // 取文件所在目录
                   const p = paths[0];
                   const dir = p.substring(0, p.lastIndexOf(p.includes('\\') ? '\\' : '/'));
                   form.setFieldValue('defaultLocalPath', dir || p);

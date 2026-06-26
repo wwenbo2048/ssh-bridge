@@ -3,7 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import os from 'os';
 import { ClientChannel } from 'ssh2';
-import { getServers, saveServer, deleteServer, ServerConfig } from './store';
+import { getServers, getServersForList, saveServer, deleteServer, ServerConfig, getAllKnownHostKeys, deleteKnownHostKey } from './store';
 import * as sshManager from './ssh-manager';
 import * as sftpHandler from './sftp-handler';
 
@@ -95,6 +95,12 @@ app.on('activate', () => {
   }
 });
 
+// Clean up all SSH connections before quitting
+app.on('before-quit', () => {
+  console.log('[SSH] Cleaning up all connections before quit...');
+  sshManager.disconnectAll();
+});
+
 // ========== App version IPC ==========
 ipcMain.handle('get-app-version', () => {
   return app.getVersion();
@@ -102,7 +108,8 @@ ipcMain.handle('get-app-version', () => {
 
 // ========== Server Management IPC ==========
 ipcMain.handle('get-servers', () => {
-  return getServers();
+  // Return servers without decrypting secrets (avoids macOS Keychain prompt on app start)
+  return getServersForList();
 });
 
 ipcMain.handle('save-server', (_event, server: ServerConfig) => {
@@ -113,6 +120,16 @@ ipcMain.handle('save-server', (_event, server: ServerConfig) => {
 ipcMain.handle('delete-server', (_event, id: string) => {
   deleteServer(id);
   sshManager.disconnect(id);
+  return true;
+});
+
+// ========== Known Host Keys Management IPC ==========
+ipcMain.handle('get-known-host-keys', () => {
+  return getAllKnownHostKeys();
+});
+
+ipcMain.handle('delete-known-host-key', (_event, hostPort: string) => {
+  deleteKnownHostKey(hostPort);
   return true;
 });
 
@@ -133,6 +150,23 @@ sshManager.setReconnectCallback((serverId: string, status: 'reconnecting' | 'rec
 ipcMain.handle('ssh-connect', async (_event, serverId: string) => {
   await sshManager.connect(serverId);
   return true;
+});
+
+// Test connection: connect then immediately disconnect (does not persist connection)
+ipcMain.handle('ssh-test-connection', async (_event, server: ServerConfig) => {
+  const testId = `__test_${Date.now()}`;
+  try {
+    // Temporarily save server config so connect() can find it
+    saveServer({ ...server, id: testId });
+    await sshManager.connect(testId);
+    return { success: true, message: '连接成功' };
+  } catch (err: any) {
+    return { success: false, message: err.message || '连接失败' };
+  } finally {
+    // Always clean up the test server + connection
+    try { sshManager.disconnect(testId); } catch (e) { /* ignore */ }
+    try { deleteServer(testId); } catch (e) { /* ignore */ }
+  }
 });
 
 ipcMain.handle('ssh-is-reconnecting', (_event, serverId: string) => {
@@ -167,10 +201,10 @@ ipcMain.handle('ssh-exec', async (_event, serverId: string, command: string) => 
 ipcMain.handle('ssh-open-shell', async (_event, tabId: string, serverId: string, cols: number, rows: number) => {
   if (!mainWindow) throw new Error('No main window');
 
-  // Close existing shell for this tab if any
+  // Close existing shell for this tab if any (e.g. reconnect after disconnect)
   const existing = shells.get(tabId);
   if (existing) {
-    existing.shell.close();
+    try { existing.shell.close(); } catch (e) { /* shell may already be closed */ }
     shells.delete(tabId);
   }
 
@@ -326,7 +360,25 @@ ipcMain.handle('sftp-cancel-transfer', async (_event, transferId: string) => {
 
 ipcMain.handle('sftp-stat', async (_event, serverId: string, remotePath: string) => {
   const stat = await sftpHandler.statFile(serverId, remotePath);
-  return { size: stat.size, isDirectory: stat.isDirectory(), mtime: stat.mtime * 1000 };
+  return {
+    size: stat.size,
+    isDirectory: stat.isDirectory(),
+    mtime: stat.mtime * 1000,
+    mode: stat.mode,
+    uid: stat.uid,
+    gid: stat.gid,
+    permissions: '0' + (stat.mode & 0o777).toString(8),
+  };
+});
+
+ipcMain.handle('sftp-chmod', async (_event, serverId: string, remotePath: string, mode: number) => {
+  await sftpHandler.chmod(serverId, remotePath, mode);
+  return true;
+});
+
+ipcMain.handle('sftp-chown', async (_event, serverId: string, remotePath: string, uid: number, gid: number) => {
+  await sftpHandler.chown(serverId, remotePath, uid, gid);
+  return true;
 });
 
 ipcMain.handle('sftp-read-file', async (_event, serverId: string, remotePath: string) => {

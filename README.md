@@ -57,6 +57,23 @@
 - **自动重连**：意外断开后最多尝试 3 次（指数退避），自动恢复连接
 - **断连通知**：重连中/成功/失败实时提示，用户随时掌握连接状态
 
+### 安全加固
+- **主机密钥验证 (TOFU)**：首次连接自动信任服务器指纹，后续连接严格校验，防止中间人攻击
+- **敏感信息加密**：密码和私钥密码使用加密算法存储，不在磁盘上明文保存
+- **断开全部连接**：一键断开所有活跃 SSH/SFTP 会话，释放资源并清除状态
+- **传输进度与重试**：上传/下载失败可手动重试，避免从头开始
+- **传输完成通知**：耗时超过 10 秒的传输完成后发送系统通知，后台操作不遗漏
+
+### 文件浏览器增强
+- **虚拟滚动**：当目录文件超过 200 个时自动启用虚拟滚动，保持列表流畅
+- **远程文件权限管理**：可视化编辑 chmod（rwx 复选框 + 八进制输入）和 chown（UID/GID）
+- **大文件编辑保护**：超过 5 MB 的文件后端拒绝读取，2 MB 以上弹窗预警，编辑器自动降级语法高亮
+- **远程编辑器缓存**：最近编辑的 10 个文件缓存在内存中，重复打开秒加载
+
+### 终端增强
+- **输出缓冲**：使用 requestAnimationFrame 批量写入，防止高频 `term.write()` 卡 UI
+- **滚动缓冲限制**：scrollback 上限 5000 行，避免 `cat` 大文件导致内存暴涨
+
 ### 主题
 - 固定深色主题，适合长时间使用
 
@@ -114,23 +131,28 @@ sshBridge/
 │   ├── main.ts             # 主进程入口，IPC 路由
 │   ├── preload.ts          # 预加载脚本，暴露安全 API
 │   ├── ssh-manager.ts      # SSH 连接管理（连接池 + SFTP 缓存 + 自动重连）
-│   ├── sftp-handler.ts     # SFTP 文件传输处理（全局并发池）
+│   ├── sftp-handler.ts     # SFTP 文件传输处理（全局并发池 + chmod/chown）
 │   └── store.ts            # electron-store 配置持久化
 ├── src/                     # React 渲染进程
 │   ├── components/
-│   │   ├── ServerList.tsx  # 服务器列表（导入/导出配置）
+│   │   ├── ServerList.tsx  # 服务器列表（导入/导出配置 + 连接测试）
 │   │   ├── ServerForm.tsx  # 添加/编辑服务器表单
-│   │   ├── Terminal.tsx    # SSH 终端（预设命令 + 服务器笔记）
-│   │   ├── FileExplorer.tsx# 文件传输（双栏 + 树形导航 + 路径补全 + 批量操作）
-│   │   ├── CodeEditor.tsx  # 代码编辑器（Prism.js 语法高亮）
-│   │   └── Performance.tsx # 性能监控面板（仪表盘 + 网络/磁盘 IO + 告警）
+│   │   ├── Terminal.tsx    # SSH 终端（预设命令 + 服务器笔记 + 输出缓冲）
+│   │   ├── FileExplorer.tsx# 文件传输（双栏 + 树形导航 + 路径补全 + 虚拟滚动 + 权限管理）
+│   │   ├── CodeEditor.tsx  # 代码编辑器（Prism.js 语法高亮 + 大文件降级）
+│   │   ├── Performance.tsx # 性能监控面板（仪表盘 + 网络/磁盘 IO + 告警）
+│   │   └── fileExplorer/   # FileExplorer 子组件
+│   │       ├── TransferQueue.tsx      # 传输队列与进度
+│   │       ├── DuplicateFileModal.tsx # 重复文件处理
+│   │       ├── PermissionModal.tsx    # 权限管理（chmod/chown）
+│   │       └── utils.ts    # 工具函数与类型
 │   ├── stores/
 │   │   └── serverStore.ts  # Zustand 状态管理
 │   ├── mock/
 │   │   └── browserMock.ts  # 浏览器开发环境 mock
 │   ├── types/
 │   │   └── index.ts        # TypeScript 类型定义
-│   ├── App.tsx             # 主应用组件（断连通知）
+│   ├── App.tsx             # 主应用组件（断连通知 + 断开全部连接）
 │   └── main.tsx            # React 入口
 ├── package.json
 ├── vite.config.ts           # Vite 配置

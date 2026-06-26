@@ -21,6 +21,7 @@ let connectedServers = new Set<string>();
 
 const mockBridge: typeof window.sshBridge = {
   getAppVersion: async () => '1.0.0',
+  getPathForFile: (_file: File) => '/mock/path/file.txt',
   getServers: async () => mockServers,
   saveServer: async (server) => {
     const idx = mockServers.findIndex((s) => s.id === server.id);
@@ -33,11 +34,14 @@ const mockBridge: typeof window.sshBridge = {
     if (idx >= 0) mockServers.splice(idx, 1);
     return true;
   },
+  getKnownHostKeys: async () => ({}),
+  deleteKnownHostKey: async (_hostPort) => true,
   connect: async (serverId) => {
     await new Promise((r) => setTimeout(r, 500));
     connectedServers.add(serverId);
     return true;
   },
+  testConnection: async (_server) => ({ success: true, message: '连接成功' }),
   disconnect: async (serverId) => {
     connectedServers.delete(serverId);
     return true;
@@ -79,7 +83,9 @@ const mockBridge: typeof window.sshBridge = {
   sftpRename: async () => true,
   sftpUpload: async () => true,
   sftpDownload: async () => true,
-  sftpStat: async () => ({ size: 1024, isDirectory: false, mtime: Date.now() }),
+  sftpStat: async () => ({ size: 1024, isDirectory: false, mtime: Date.now(), mode: 0o644, uid: 0, gid: 0, permissions: '0644' }),
+  sftpChmod: async () => true,
+  sftpChown: async () => true,
   sftpCheckFile: async () => ({ exists: false, size: 0 }),
   sftpCancelTransfer: async () => true,
   sftpReadFile: async () => '// Mock file content\nHello World!',

@@ -1,6 +1,7 @@
 import { Client, ClientChannel, SFTPWrapper } from 'ssh2';
 import fs from 'fs';
-import { ServerConfig, getServer } from './store';
+import crypto from 'crypto';
+import { ServerConfig, getServer, getKnownHostKey, saveKnownHostKey } from './store';
 
 interface SSHConnection {
   client: Client;
@@ -74,6 +75,9 @@ function createConnection(serverId: string, server: ServerConfig): Promise<void>
   return new Promise((resolve, reject) => {
     const client = new Client();
 
+    // Track host key verification result for descriptive error messages
+    let hostKeyRejected = false;
+
     // Reuse existing conn object if reconnecting, otherwise create new
     let conn = connections.get(serverId);
     if (!conn) {
@@ -106,7 +110,14 @@ function createConnection(serverId: string, server: ServerConfig): Promise<void>
 
     client.on('error', (err) => {
       conn!.ready = false;
-      reject(err);
+      if (hostKeyRejected) {
+        reject(new Error(
+          `主机密钥验证失败：服务器 ${server.host}:${server.port} 的密钥与之前记录的不一致，` +
+          `可能存在中间人攻击风险。如确认安全，请清除已知主机密钥后重试。`
+        ));
+      } else {
+        reject(err);
+      }
     });
 
     client.on('close', () => {
@@ -124,8 +135,13 @@ function createConnection(serverId: string, server: ServerConfig): Promise<void>
         return;
       }
 
-      // Unexpected disconnect — attempt auto-reconnect
-      if (wasReady && conn!.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+      // Attempt auto-reconnect if the connection was previously ready
+      // OR if we're in the middle of a reconnection sequence.
+      // (When a reconnect attempt itself fails, wasReady is false but
+      //  reconnecting is true — we must continue the retry loop.)
+      const shouldReconnect = wasReady || conn!.reconnecting;
+
+      if (shouldReconnect && conn!.reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
         conn!.reconnecting = true;
         const attempt = conn!.reconnectAttempts + 1;
         const delay = RECONNECT_BASE_DELAY * Math.pow(2, attempt - 1);
@@ -133,20 +149,48 @@ function createConnection(serverId: string, server: ServerConfig): Promise<void>
         if (onReconnectCb) onReconnectCb(serverId, 'reconnecting');
 
         setTimeout(() => {
-          attemptReconnect(serverId, conn!).catch(() => {
-            // attemptReconnect handles failure internally
-          });
+          // Skip if connection was replaced (e.g. user reconnected manually)
+          if (!conn!.userDisconnect) {
+            attemptReconnect(serverId, conn!).catch(() => {
+              // attemptReconnect handles failure internally
+            });
+          }
         }, delay);
-      } else if (conn!.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+      } else if (shouldReconnect) {
+        // Max reconnect attempts reached
         console.log(`[SSH] Max reconnect attempts reached for ${serverId}, giving up.`);
+        conn!.reconnecting = false;
         if (onReconnectCb) onReconnectCb(serverId, 'failed');
         if (onDisconnectCb) onDisconnectCb(serverId, 'Reconnect failed after max attempts');
+        connections.delete(serverId);
+      } else {
+        // Initial connection failed (never connected, not reconnecting)
         connections.delete(serverId);
       }
     });
 
     try {
-      client.connect(buildConnectConfig(server));
+      const connectConfig = buildConnectConfig(server);
+      // Host key verification using TOFU (Trust On First Use) model
+      connectConfig.hostVerifier = (hostKey: Buffer) => {
+        const fingerprint = crypto.createHash('sha256').update(hostKey).digest('base64');
+        const hostPort = `${server.host}:${server.port}`;
+        const known = getKnownHostKey(hostPort);
+        if (!known) {
+          // First connection to this host — save the key
+          console.log(`[SSH] First connection to ${hostPort}, saving host key fingerprint.`);
+          saveKnownHostKey(hostPort, fingerprint);
+          return true;
+        }
+        if (known === fingerprint) {
+          return true; // Key matches
+        }
+        // Key mismatch — potential MITM
+        console.warn(`[SSH] Host key mismatch for ${hostPort}! Expected ${known}, got ${fingerprint}`);
+        hostKeyRejected = true;
+        return false;
+      };
+      client.connect(connectConfig);
     } catch (err) {
       reject(err);
     }
@@ -206,6 +250,66 @@ export function isReconnecting(serverId: string): boolean {
   return conn ? conn.reconnecting : false;
 }
 
+// ===== Lazy reconnection lock =====
+// Prevents multiple concurrent reconnection attempts for the same server.
+const reconnectLocks = new Map<string, Promise<void>>();
+
+/**
+ * Ensure that an SSH connection is established for the given server.
+ * If already connected, returns immediately.
+ * If not connected, attempts to (re)connect automatically.
+ * Uses a per-server lock to prevent concurrent reconnection attempts.
+ */
+export async function ensureConnected(serverId: string): Promise<void> {
+  const conn = connections.get(serverId);
+  if (conn && conn.ready) {
+    return; // Already connected
+  }
+
+  // If a reconnection is already in progress, wait for it
+  const existingLock = reconnectLocks.get(serverId);
+  if (existingLock) {
+    await existingLock;
+    // Check again after waiting
+    const conn2 = connections.get(serverId);
+    if (conn2 && conn2.ready) return;
+    // If still not ready, fall through to try again
+  }
+
+  const server = getServer(serverId);
+  if (!server) {
+    throw new Error('Server not found');
+  }
+
+  // Clean up any stale connection entry
+  const staleConn = connections.get(serverId);
+  if (staleConn) {
+    staleConn.userDisconnect = true; // prevent pending reconnect timers from firing
+    try { staleConn.client.end(); } catch (e) { /* ignore */ }
+    connections.delete(serverId);
+  }
+
+  // Notify frontend that a lazy reconnection is starting
+  console.log(`[SSH] Lazy reconnect to ${serverId} starting...`);
+  if (onReconnectCb) onReconnectCb(serverId, 'reconnecting');
+
+  // Start new connection attempt with lock
+  const connectPromise = createConnection(serverId, server);
+  reconnectLocks.set(serverId, connectPromise);
+  try {
+    await connectPromise;
+    console.log(`[SSH] Lazy reconnect to ${serverId} succeeded.`);
+    // Notify frontend that connection is back
+    if (onReconnectCb) onReconnectCb(serverId, 'reconnected');
+  } catch (err: any) {
+    console.log(`[SSH] Lazy reconnect to ${serverId} failed: ${err.message}`);
+    if (onReconnectCb) onReconnectCb(serverId, 'failed');
+    throw err;
+  } finally {
+    reconnectLocks.delete(serverId);
+  }
+}
+
 /**
  * Acquire an exec slot for the given connection.
  * If MAX_CONCURRENT_EXEC channels are already open, the caller will wait
@@ -235,17 +339,21 @@ function releaseExecSlot(conn: SSHConnection): void {
   }
 }
 
-export function exec(serverId: string, command: string): Promise<string> {
-  const conn = connections.get(serverId);
+export async function exec(serverId: string, command: string): Promise<string> {
+  let conn = connections.get(serverId);
   if (!conn || !conn.ready) {
-    return Promise.reject(new Error('Not connected'));
+    // Auto-reconnect if connection is dead
+    await ensureConnected(serverId);
+    conn = connections.get(serverId);
+    if (!conn) throw new Error('Not connected');
   }
 
-  return acquireExecSlot(conn).then(() => {
-    return new Promise<string>((resolve, reject) => {
-      conn.client.exec(command, (err: Error | undefined, stream: ClientChannel) => {
+  await acquireExecSlot(conn);
+
+  return new Promise<string>((resolve, reject) => {
+    conn!.client.exec(command, (err: Error | undefined, stream: ClientChannel) => {
         if (err) {
-          releaseExecSlot(conn);
+          releaseExecSlot(conn!);
           reject(err);
           return;
         }
@@ -262,7 +370,7 @@ export function exec(serverId: string, command: string): Promise<string> {
         });
 
         stream.on('close', () => {
-          releaseExecSlot(conn);
+          releaseExecSlot(conn!);
           if (stderr && !stdout) {
             reject(new Error(stderr));
           } else {
@@ -271,24 +379,27 @@ export function exec(serverId: string, command: string): Promise<string> {
         });
       });
     });
-  });
 }
 
-export function openShell(
+export async function openShell(
   serverId: string,
   onData: (data: Buffer) => void,
   onClose: () => void,
   cols: number = 80,
   rows: number = 24
 ): Promise<ClientChannel> {
-  return new Promise((resolve, reject) => {
-    const conn = connections.get(serverId);
-    if (!conn || !conn.ready) {
-      reject(new Error('Not connected'));
-      return;
-    }
+  let conn = connections.get(serverId);
+  if (!conn || !conn.ready) {
+    // Auto-reconnect if connection is dead
+    await ensureConnected(serverId);
+    conn = connections.get(serverId);
+  }
+  if (!conn || !conn.ready) {
+    throw new Error('Not connected');
+  }
 
-    conn.client.shell({ cols, rows, term: 'xterm-256color' }, (err: Error | undefined, stream: ClientChannel) => {
+  return new Promise((resolve, reject) => {
+    conn!.client.shell({ cols, rows, term: 'xterm-256color' }, (err: Error | undefined, stream: ClientChannel) => {
       if (err) {
         reject(err);
         return;
@@ -302,10 +413,16 @@ export function openShell(
   });
 }
 
-export function getSFTP(serverId: string): Promise<SFTPWrapper> {
-  const conn = connections.get(serverId);
+
+export async function getSFTP(serverId: string): Promise<SFTPWrapper> {
+  let conn = connections.get(serverId);
   if (!conn || !conn.ready) {
-    return Promise.reject(new Error('Not connected'));
+    // Auto-reconnect if connection is dead
+    await ensureConnected(serverId);
+    conn = connections.get(serverId);
+    if (!conn || !conn.ready) {
+      throw new Error('Not connected');
+    }
   }
 
   // Return cached SFTP session
@@ -348,5 +465,21 @@ export function resetSFTP(serverId: string): void {
     try { conn.sftp.end(); } catch (e) { /* ignore */ }
     conn.sftp = null;
     conn.sftpReady = null;
+  }
+}
+
+/**
+ * Disconnect all active SSH connections.
+ * Called during app shutdown to ensure clean resource cleanup.
+ */
+export function disconnectAll(): void {
+  for (const [serverId, conn] of connections.entries()) {
+    conn.userDisconnect = true; // prevent auto-reconnect
+    if (conn.sftp) {
+      try { conn.sftp.end(); } catch (e) { /* ignore */ }
+    }
+    try { conn.client.end(); } catch (e) { /* ignore */ }
+    connections.delete(serverId);
+    console.log(`[SSH] Disconnected ${serverId} during shutdown.`);
   }
 }

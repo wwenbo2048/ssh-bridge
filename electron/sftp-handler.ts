@@ -109,11 +109,16 @@ export function cancelTransfer(transferId: string): boolean {
   return false;
 }
 
-// Helper: get SFTP with auto-retry on channel failure
+// Helper: get SFTP with auto-retry on channel failure.
+// getSFTP now auto-reconnects the SSH connection if it's dead.
+// This retry handles SFTP channel-level errors (e.g. stale SFTP session).
 async function getSFTPWithRetry(serverId: string): Promise<SFTPWrapper> {
   try {
     return await getSFTP(serverId);
   } catch (err: any) {
+    // If the error is a connection-level failure, getSFTP already tried
+    // to reconnect and failed — re-throwing is appropriate.
+    // For SFTP session errors, reset and retry once.
     resetSFTP(serverId);
     return await getSFTP(serverId);
   }
@@ -378,20 +383,67 @@ export function statFile(serverId: string, remotePath: string): Promise<Stats> {
   });
 }
 
-// Read remote file content as string
+// Change file permissions (chmod)
+export function chmod(serverId: string, remotePath: string, mode: number): Promise<void> {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const sftp = await getSFTPWithRetry(serverId);
+      sftp.chmod(remotePath, mode, (err: any) => {
+        if (err) reject(err); else resolve();
+      });
+    } catch (err) { reject(err); }
+  });
+}
+
+// Change file owner (chown)
+export function chown(serverId: string, remotePath: string, uid: number, gid: number): Promise<void> {
+  return new Promise(async (resolve, reject) => {
+    try {
+      const sftp = await getSFTPWithRetry(serverId);
+      sftp.chown(remotePath, uid, gid, (err: any) => {
+        if (err) reject(err); else resolve();
+      });
+    } catch (err) { reject(err); }
+  });
+}
+
+// Maximum file size for in-editor reading (5 MB)
+const MAX_READ_FILE_SIZE = 5 * 1024 * 1024;
+
+// Read remote file content as string (with size guard and timeout)
 export function readFileContent(serverId: string, remotePath: string): Promise<string> {
   return new Promise(async (resolve, reject) => {
     try {
       const sftp = await getSFTPWithRetry(serverId);
-      const chunks: Buffer[] = [];
-      const readStream = sftp.createReadStream(remotePath);
-      readStream.on('data', (chunk: any) => {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+
+      // Pre-check file size to avoid memory exhaustion on large files
+      sftp.stat(remotePath, (statErr: any, stat: any) => {
+        if (statErr) { reject(statErr); return; }
+        if (stat.size > MAX_READ_FILE_SIZE) {
+          reject(new Error(`文件过大（${(stat.size / 1024 / 1024).toFixed(1)} MB），编辑器限制为 ${MAX_READ_FILE_SIZE / 1024 / 1024} MB。请下载后使用本地编辑器打开。`));
+          return;
+        }
+
+        // Read with timeout to avoid hanging on slow connections
+        const timeout = setTimeout(() => {
+          readStream.destroy();
+          reject(new Error('读取文件超时'));
+        }, 30000);
+
+        const chunks: Buffer[] = [];
+        const readStream = sftp.createReadStream(remotePath);
+        readStream.on('data', (chunk: any) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        readStream.on('end', () => {
+          clearTimeout(timeout);
+          resolve(Buffer.concat(chunks).toString('utf-8'));
+        });
+        readStream.on('error', (err: any) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
       });
-      readStream.on('end', () => {
-        resolve(Buffer.concat(chunks).toString('utf-8'));
-      });
-      readStream.on('error', (err: any) => reject(err));
     } catch (err) { reject(err); }
   });
 }

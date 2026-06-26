@@ -10,6 +10,7 @@ export interface ServerConfig {
   passphrase?: string;
   defaultRemotePath?: string;
   defaultLocalPath?: string;
+  group?: string;
 }
 
 export type ConnectionStatus = 'disconnected' | 'connecting' | 'connected';
@@ -119,10 +120,15 @@ declare global {
   interface Window {
     sshBridge: {
       getAppVersion: () => Promise<string>;
+      getPathForFile: (file: File) => string;
       getServers: () => Promise<ServerConfig[]>;
       saveServer: (server: ServerConfig) => Promise<boolean>;
       deleteServer: (id: string) => Promise<boolean>;
+      // Known host key management (TOFU)
+      getKnownHostKeys: () => Promise<Record<string, string>>;
+      deleteKnownHostKey: (hostPort: string) => Promise<boolean>;
       connect: (serverId: string) => Promise<boolean>;
+      testConnection: (server: ServerConfig) => Promise<{ success: boolean; message: string }>;
       disconnect: (serverId: string) => Promise<boolean>;
       isConnected: (serverId: string) => Promise<boolean>;
       isReconnecting: (serverId: string) => Promise<boolean>;
@@ -142,7 +148,9 @@ declare global {
       sftpRename: (serverId: string, oldPath: string, newPath: string) => Promise<boolean>;
       sftpUpload: (serverId: string, localPath: string, remotePath: string, resume?: boolean, transferId?: string) => Promise<boolean>;
       sftpDownload: (serverId: string, remotePath: string, localPath: string, resume?: boolean, transferId?: string) => Promise<boolean>;
-      sftpStat: (serverId: string, remotePath: string) => Promise<{ size: number; isDirectory: boolean; mtime: number }>;
+      sftpStat: (serverId: string, remotePath: string) => Promise<{ size: number; isDirectory: boolean; mtime: number; mode: number; uid: number; gid: number; permissions: string }>;
+      sftpChmod: (serverId: string, remotePath: string, mode: number) => Promise<boolean>;
+      sftpChown: (serverId: string, remotePath: string, uid: number, gid: number) => Promise<boolean>;
       sftpCheckFile: (serverId: string, remotePath: string) => Promise<{ exists: boolean; size: number }>;
       sftpCancelTransfer: (transferId: string) => Promise<boolean>;
       sftpReadFile: (serverId: string, remotePath: string) => Promise<string>;

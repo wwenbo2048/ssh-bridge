@@ -1,16 +1,24 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 contextBridge.exposeInMainWorld('sshBridge', {
   // App info
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
+
+  // Resolve real filesystem path for a File object dropped from outside the app (Electron 32+)
+  getPathForFile: (file: File) => webUtils.getPathForFile(file),
 
   // Server management
   getServers: () => ipcRenderer.invoke('get-servers'),
   saveServer: (server: any) => ipcRenderer.invoke('save-server', server),
   deleteServer: (id: string) => ipcRenderer.invoke('delete-server', id),
 
+  // Known host keys management
+  getKnownHostKeys: () => ipcRenderer.invoke('get-known-host-keys'),
+  deleteKnownHostKey: (hostPort: string) => ipcRenderer.invoke('delete-known-host-key', hostPort),
+
   // SSH connection
   connect: (serverId: string) => ipcRenderer.invoke('ssh-connect', serverId),
+  testConnection: (server: any) => ipcRenderer.invoke('ssh-test-connection', server),
   disconnect: (serverId: string) => ipcRenderer.invoke('ssh-disconnect', serverId),
   isConnected: (serverId: string) => ipcRenderer.invoke('ssh-is-connected', serverId),
   isReconnecting: (serverId: string) => ipcRenderer.invoke('ssh-is-reconnecting', serverId),
@@ -62,6 +70,10 @@ contextBridge.exposeInMainWorld('sshBridge', {
     ipcRenderer.invoke('sftp-download', serverId, remotePath, localPath, resume, transferId),
   sftpStat: (serverId: string, remotePath: string) =>
     ipcRenderer.invoke('sftp-stat', serverId, remotePath),
+  sftpChmod: (serverId: string, remotePath: string, mode: number) =>
+    ipcRenderer.invoke('sftp-chmod', serverId, remotePath, mode),
+  sftpChown: (serverId: string, remotePath: string, uid: number, gid: number) =>
+    ipcRenderer.invoke('sftp-chown', serverId, remotePath, uid, gid),
   sftpCheckFile: (serverId: string, remotePath: string) =>
     ipcRenderer.invoke('sftp-check-file', serverId, remotePath),
   sftpReadFile: (serverId: string, remotePath: string) =>

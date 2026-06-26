@@ -5,7 +5,6 @@ import {
   Space,
   Input,
   AutoComplete,
-  Progress,
   message,
   Modal,
   Typography,
@@ -13,9 +12,6 @@ import {
   Tooltip,
   Tree,
   Spin,
-  Tag,
-  Badge,
-  Collapse,
   Dropdown,
   theme,
 } from 'antd';
@@ -34,91 +30,27 @@ import {
   ArrowLeftOutlined,
   CaretUpOutlined,
   CaretDownOutlined,
-  CheckCircleOutlined,
-  CloseCircleOutlined,
   LoadingOutlined,
-  PauseCircleOutlined,
-  SyncOutlined,
   EditOutlined,
   FormOutlined,
+  SearchOutlined,
+  LockOutlined,
 } from '@ant-design/icons';
 import { FileInfo, LocalFileInfo, TransferProgress, FolderProgress } from '../types';
 import { useServerStore } from '../stores/serverStore';
 import CodeEditor from './CodeEditor';
+import TransferQueue from './fileExplorer/TransferQueue';
+import DuplicateFileModal from './fileExplorer/DuplicateFileModal';
+import PermissionModal from './fileExplorer/PermissionModal';
+import type { DuplicateFileModalState } from './fileExplorer/DuplicateFileModal';
+import type { PermissionModalState } from './fileExplorer/PermissionModal';
+import { TransferTask, formatSize, formatDate, runConcurrent, generateTaskId, MAX_CONCURRENT_TRANSFERS } from './fileExplorer/utils';
 
 const { Text } = Typography;
 
 interface FileExplorerProps {
   serverId: string;
 }
-
-// ===== Transfer Task Types =====
-interface TransferTask {
-  id: string;
-  type: 'upload' | 'download' | 'delete';
-  filename: string;
-  sourcePath: string;
-  targetPath: string;
-  status: 'pending' | 'transferring' | 'completed' | 'failed' | 'skipped' | 'cancelled';
-  progress: number;
-  transferred: number;
-  totalSize: number;
-  error?: string;
-  /** For delete tasks: is this a remote file? */
-  isRemote?: boolean;
-  /** For delete tasks: is this a directory? */
-  isDirectory?: boolean;
-  /** For batch delete: batch group id to cancel whole batch */
-  batchId?: string;
-}
-
-let taskIdCounter = 0;
-const generateTaskId = () => `task-${++taskIdCounter}-${Date.now()}`;
-
-/**
- * Run async tasks with a concurrency limit.
- * Similar to Promise.all but caps the number of in-flight tasks.
- */
-async function runConcurrent<T>(
-  tasks: (() => Promise<T>)[],
-  limit: number
-): Promise<PromiseSettledResult<T>[]> {
-  const results: PromiseSettledResult<T>[] = new Array(tasks.length);
-  let idx = 0;
-  const worker = async () => {
-    while (idx < tasks.length) {
-      const i = idx++;
-      try {
-        const value = await tasks[i]();
-        results[i] = { status: 'fulfilled', value };
-      } catch (reason) {
-        results[i] = { status: 'rejected', reason };
-      }
-    }
-  };
-  const workers: Promise<void>[] = [];
-  for (let w = 0; w < Math.min(limit, tasks.length); w++) {
-    workers.push(worker());
-  }
-  await Promise.all(workers);
-  return results;
-}
-
-/** Maximum number of concurrent file transfers (uploads or downloads) */
-const MAX_CONCURRENT_TRANSFERS = 5;
-
-const formatSize = (bytes: number): string => {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-};
-
-const formatDate = (timestamp: number): string => {
-  if (!timestamp) return '-';
-  return new Date(timestamp).toLocaleString('zh-CN');
-};
 
 // ===== Resizable Header Cell =====
 interface ResizableHeaderCellProps {
@@ -172,6 +104,17 @@ const ResizableHeaderCell: React.FC<ResizableHeaderCellProps> = ({ width, onResi
     </th>
   );
 };
+
+// Parse ls -l style longname: "-rw-r--r-- 1 root root 1234 Jun 22 10:00 filename"
+function parseLongname(longname: string): { permissions: string; ownerGroup: string } {
+  if (!longname || longname === '..') return { permissions: '-', ownerGroup: '-' };
+  const parts = longname.trim().split(/\s+/);
+  if (parts.length < 4) return { permissions: '-', ownerGroup: '-' };
+  const permissions = parts[0] || '-';
+  const owner = parts[2] || '-';
+  const group = parts[3] || '-';
+  return { permissions, ownerGroup: `${owner}:${group}` };
+}
 
 const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
   const { token } = theme.useToken();
@@ -232,10 +175,19 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
   const [editorContent, setEditorContent] = useState('');
   const [editorLoading, setEditorLoading] = useState(false);
   const [editorSaving, setEditorSaving] = useState(false);
+  const [editorLargeFile, setEditorLargeFile] = useState(false);
+
+  // File content cache: path → content (avoids re-fetching when re-opening same file)
+  const editorCacheRef = useRef<Map<string, string>>(new Map());
 
   // Duplicate file modal state
-  const [duplicateModal, setDuplicateModal] = useState<{ visible: boolean; filename: string; onOverwrite: () => void; onSkip: () => void; onResume?: () => void }>({
-    visible: false, filename: '', onOverwrite: () => {}, onSkip: () => {},
+  const [duplicateModal, setDuplicateModal] = useState<DuplicateFileModalState>({
+    visible: false, filename: '', onOverwrite: () => {}, onSkip: () => {}, onCancel: () => {},
+  });
+
+  // Permission modal state (P2-1: chmod/chown)
+  const [permissionModal, setPermissionModal] = useState<PermissionModalState>({
+    visible: false, filename: '', remotePath: '',
   });
 
   // Folder size state (async du calculation)
@@ -249,20 +201,27 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
 
   // Column width state
   const [localColWidths, setLocalColWidths] = useState({ filename: 200, size: 100, modifyTime: 160, type: 70, actions: 100 });
-  const [remoteColWidths, setRemoteColWidths] = useState({ filename: 200, size: 100, modifyTime: 160, actions: 120 });
+  const [remoteColWidths, setRemoteColWidths] = useState({ filename: 180, permissions: 90, ownerGroup: 100, size: 80, modifyTime: 140, actions: 110 });
 
   // Sort state
   const [localSort, setLocalSort] = useState<{ field: string; order: 'ascend' | 'descend' | null }>({ field: '', order: null });
   const [remoteSort, setRemoteSort] = useState<{ field: string; order: 'ascend' | 'descend' | null }>({ field: '', order: null });
 
   // Divider drag state
-  const [leftRatio, setLeftRatio] = useState(0.5);
+  const [leftRatio, setLeftRatio] = useState(0.43);
   const containerRef = useRef<HTMLDivElement>(null);
   const isDragging = useRef(false);
 
   // Multi-select state
   const [selectedLocalKeys, setSelectedLocalKeys] = useState<React.Key[]>([]);
   const [selectedRemoteKeys, setSelectedRemoteKeys] = useState<React.Key[]>([]);
+
+  // P1-3: File search/filter state
+  const [localSearch, setLocalSearch] = useState('');
+  const [remoteSearch, setRemoteSearch] = useState('');
+
+  // Drag-over visual feedback for remote panel
+  const [remoteDragOver, setRemoteDragOver] = useState(false);
 
   // Dynamic table scroll height
   const [tableScrollY, setTableScrollY] = useState<number>(400);
@@ -351,19 +310,32 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
   const sortedLocalFiles = useMemo(() => sortFiles(localFiles, localSort), [localFiles, localSort]);
   const sortedRemoteFiles = useMemo(() => sortFiles(remoteFiles, remoteSort), [remoteFiles, remoteSort]);
 
+  // P1-3: Apply search filter
+  const filteredLocalFiles = useMemo(() => {
+    if (!localSearch.trim()) return sortedLocalFiles;
+    const kw = localSearch.toLowerCase();
+    return sortedLocalFiles.filter((f) => f.filename.toLowerCase().includes(kw));
+  }, [sortedLocalFiles, localSearch]);
+
+  const filteredRemoteFiles = useMemo(() => {
+    if (!remoteSearch.trim()) return sortedRemoteFiles;
+    const kw = remoteSearch.toLowerCase();
+    return sortedRemoteFiles.filter((f) => f.filename.toLowerCase().includes(kw));
+  }, [sortedRemoteFiles, remoteSearch]);
+
   // Parent directory ".." entries
   const isLocalRoot = !localPath || localPath === '/' || localPath === '\\';
   const isRemoteRoot = !remotePath || remotePath === '/';
 
   const localFilesWithParent: (LocalFileInfo & { isParent?: boolean })[] = useMemo(() => {
-    if (isLocalRoot) return sortedLocalFiles;
-    return [{ filename: '..', fullPath: '__parent__', isDirectory: true, size: 0, modifyTime: 0, isParent: true }, ...sortedLocalFiles];
-  }, [isLocalRoot, sortedLocalFiles]);
+    if (isLocalRoot) return filteredLocalFiles;
+    return [{ filename: '..', fullPath: '__parent__', isDirectory: true, size: 0, modifyTime: 0, isParent: true }, ...filteredLocalFiles];
+  }, [isLocalRoot, filteredLocalFiles]);
 
   const remoteFilesWithParent: (FileInfo & { isParent?: boolean })[] = useMemo(() => {
-    if (isRemoteRoot) return sortedRemoteFiles;
-    return [{ filename: '..', longname: '..', attrs: {}, isDirectory: true, size: 0, modifyTime: 0, isParent: true }, ...sortedRemoteFiles];
-  }, [isRemoteRoot, sortedRemoteFiles]);
+    if (isRemoteRoot) return filteredRemoteFiles;
+    return [{ filename: '..', longname: '..', attrs: {}, isDirectory: true, size: 0, modifyTime: 0, isParent: true }, ...filteredRemoteFiles];
+  }, [isRemoteRoot, filteredRemoteFiles]);
 
   // Clear selection when path changes
   useEffect(() => { setSelectedLocalKeys([]); }, [localPath]);
@@ -558,11 +530,14 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
           // Avoid duplicate completion handling
           if (completedTaskIdsRef.current.has(task.id)) return prev;
           completedTaskIdsRef.current.add(task.id);
+          const completedTask = task;
           const taskId = task.id;
           setTimeout(() => {
-            setTransferTasks((p) => p.map((t) => t.id === taskId ? { ...t, status: 'completed', progress: 100 } : t));
+            updateTaskStatus(taskId, 'completed');
             loadRemoteFiles();
           }, 300);
+          // Send notification immediately (task object is captured)
+          notifyTransferCompletion(completedTask, 'completed');
         }
 
         return prev.map((t) =>
@@ -591,11 +566,13 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
         if (data.progress >= 100) {
           if (completedTaskIdsRef.current.has(task.id)) return prev;
           completedTaskIdsRef.current.add(task.id);
+          const completedTask = task;
           const taskId = task.id;
           setTimeout(() => {
-            setTransferTasks((p) => p.map((t) => t.id === taskId ? { ...t, status: 'completed', progress: 100 } : t));
+            updateTaskStatus(taskId, 'completed');
             loadLocalFiles();
           }, 300);
+          notifyTransferCompletion(completedTask, 'completed');
         }
 
         return prev.map((t) =>
@@ -858,14 +835,59 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
 
   // ===== Upload / Download (queue-based with duplicate check) =====
 
+  // Track task start times for transfer duration notification
+  const taskStartTimesRef = useRef<Map<string, number>>(new Map());
+
   // Add task to queue and execute
   const addTransferTask = (task: TransferTask) => {
+    taskStartTimesRef.current.set(task.id, Date.now());
     setTransferTasks((prev) => [task, ...prev]);
     setTransferQueueVisible(true);
   };
 
+  // Send system notification for long-running transfers that just completed/failed
+  const notifyTransferCompletion = (task: TransferTask, status: 'completed' | 'failed') => {
+    const startTime = taskStartTimesRef.current.get(task.id);
+    taskStartTimesRef.current.delete(task.id);
+    if (!startTime) return;
+    const duration = (Date.now() - startTime) / 1000;
+    // Only notify if transfer took more than 10 seconds
+    if (duration < 10) return;
+    // Only notify for file transfers, not deletes
+    if (task.type === 'delete') return;
+
+    const typeLabel = task.type === 'upload' ? '上传' : '下载';
+    const icon = status === 'completed' ? '✅' : '❌';
+    const statusLabel = status === 'completed' ? '完成' : '失败';
+    const body = `${icon} ${typeLabel} ${task.filename} ${statusLabel}（耗时 ${duration.toFixed(0)} 秒）`;
+
+    try {
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification('SSH Bridge 传输' + statusLabel, { body });
+      } else if ('Notification' in window && Notification.permission !== 'denied') {
+        Notification.requestPermission().then((perm) => {
+          if (perm === 'granted') {
+            new Notification('SSH Bridge 传输' + statusLabel, { body });
+          }
+        });
+      }
+    } catch { /* Notification API not available */ }
+  };
+
   const updateTaskStatus = (taskId: string, status: TransferTask['status'], error?: string) => {
-    setTransferTasks((prev) => prev.map((t) => t.id === taskId ? { ...t, status, error: error || t.error } : t));
+    // Check for completion transition to send notification
+    if (status === 'completed' || status === 'failed') {
+      // Find the task synchronously from current state
+      setTransferTasks((prev) => {
+        const task = prev.find((t) => t.id === taskId);
+        if (task && task.status === 'transferring') {
+          notifyTransferCompletion(task, status);
+        }
+        return prev.map((t) => t.id === taskId ? { ...t, status, error: error || t.error } : t);
+      });
+    } else {
+      setTransferTasks((prev) => prev.map((t) => t.id === taskId ? { ...t, status, error: error || t.error } : t));
+    }
   };
 
   // Cancel transfer
@@ -876,6 +898,30 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
     try {
       await window.sshBridge.sftpCancelTransfer(taskId);
     } catch { /* ignore */ }
+  };
+
+  // P1-4: Retry a failed transfer task
+  const retryTransferTask = async (task: TransferTask) => {
+    if (task.status !== 'failed' && task.status !== 'cancelled') return;
+    // Reset task state
+    updateTaskStatus(task.id, 'transferring');
+    if (completedTaskIdsRef.current.has(task.id)) {
+      completedTaskIdsRef.current.delete(task.id);
+    }
+    try {
+      if (task.type === 'upload') {
+        await window.sshBridge.sftpUpload(serverId, task.sourcePath, task.targetPath, false, task.id);
+      } else if (task.type === 'download') {
+        await window.sshBridge.sftpDownload(serverId, task.sourcePath, task.targetPath, false, task.id);
+      }
+      if (!completedTaskIdsRef.current.has(task.id)) {
+        completedTaskIdsRef.current.add(task.id);
+        updateTaskStatus(task.id, 'completed');
+      }
+    } catch (err: any) {
+      updateTaskStatus(task.id, 'failed', err.message);
+      message.error(`重试失败: ${task.filename}: ${err.message}`);
+    }
   };
 
   // Execute upload with queue + duplicate check
@@ -895,6 +941,11 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
     updateTaskStatus(task.id, 'transferring');
     try {
       await window.sshBridge.sftpUpload(serverId, localFilePath, remoteFilePath, resume, task.id);
+      // Mark as completed if not already handled by progress listener
+      if (!completedTaskIdsRef.current.has(task.id)) {
+        completedTaskIdsRef.current.add(task.id);
+        updateTaskStatus(task.id, 'completed');
+      }
     } catch (err: any) {
       updateTaskStatus(task.id, 'failed', err.message);
       message.error(`上传失败: ${filename}: ${err.message}`);
@@ -911,30 +962,41 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
     try {
       const check = await window.sshBridge.sftpCheckFile(serverId, remoteFilePath);
       if (check.exists) {
-        // Show duplicate modal
-        await new Promise<void>((resolve) => {
+        // Show duplicate modal. Each callback directly performs the action
+        // and resolves the promise — no shared mutable state needed.
+        const userChoice = await new Promise<'overwrite' | 'skip' | 'resume' | 'cancel'>((resolve) => {
+          // Guard against double-resolve
+          let resolved = false;
+          const safeResolve = (v: 'overwrite' | 'skip' | 'resume' | 'cancel') => {
+            if (!resolved) { resolved = true; resolve(v); }
+          };
           setDuplicateModal({
             visible: true,
             filename,
-            onOverwrite: () => { setDuplicateModal((s) => ({ ...s, visible: false })); resolve(); },
-            onSkip: () => {
-              setDuplicateModal((s) => ({ ...s, visible: false }));
-              const skipTask: TransferTask = {
-                id: generateTaskId(), type: 'upload', filename, sourcePath: localFilePath,
-                targetPath: remoteFilePath, status: 'skipped', progress: 100, transferred: 0, totalSize: 0,
-              };
-              addTransferTask(skipTask);
-              resolve();
-            },
-            onResume: () => {
-              setDuplicateModal((s) => ({ ...s, visible: false }));
-              executeUploadFile(localFilePath, filename, remoteFilePath, true);
-              resolve();
-            },
+            onOverwrite: () => { setDuplicateModal((s) => ({ ...s, visible: false })); safeResolve('overwrite'); },
+            onSkip: () => { setDuplicateModal((s) => ({ ...s, visible: false })); safeResolve('skip'); },
+            onResume: () => { setDuplicateModal((s) => ({ ...s, visible: false })); safeResolve('resume'); },
+            onCancel: () => { safeResolve('cancel'); },
           });
         });
-        // If modal was closed via skip or already executed (resume), return
-        if (!duplicateModal.visible) return;
+
+        if (userChoice === 'skip') {
+          const skipTask: TransferTask = {
+            id: generateTaskId(), type: 'upload', filename, sourcePath: localFilePath,
+            targetPath: remoteFilePath, status: 'skipped', progress: 100, transferred: 0, totalSize: 0,
+          };
+          addTransferTask(skipTask);
+          return;
+        }
+        if (userChoice === 'resume') {
+          await executeUploadFile(localFilePath, filename, remoteFilePath, true);
+          return;
+        }
+        if (userChoice === 'cancel') {
+          // User closed modal via X / ESC — treat as skip
+          return;
+        }
+        // userChoice === 'overwrite' → fall through to upload below
       }
       await executeUploadFile(localFilePath, filename, remoteFilePath);
     } catch (err: any) {
@@ -996,6 +1058,11 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
     updateTaskStatus(task.id, 'transferring');
     try {
       await window.sshBridge.sftpDownload(serverId, remoteFilePath, localFilePath, resume, task.id);
+      // Mark as completed if not already handled by progress listener
+      if (!completedTaskIdsRef.current.has(task.id)) {
+        completedTaskIdsRef.current.add(task.id);
+        updateTaskStatus(task.id, 'completed');
+      }
     } catch (err: any) {
       updateTaskStatus(task.id, 'failed', err.message);
       message.error(`下载失败: ${file.filename}: ${err.message}`);
@@ -1351,14 +1418,49 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
 
   const openRemoteEditor = async (record: FileInfo) => {
     const filePath = remotePath.endsWith('/') ? remotePath + record.filename : remotePath + '/' + record.filename;
+
+    // Front-end size guard: warn before attempting to read large files
+    const FILE_SIZE_WARN = 2 * 1024 * 1024; // 2 MB warning threshold
+    if (record.size > FILE_SIZE_WARN) {
+      const sizeMB = (record.size / 1024 / 1024).toFixed(1);
+      const confirmed = await new Promise<boolean>((resolve) => {
+        Modal.confirm({
+          title: '文件较大',
+          content: `"${record.filename}" 大小约 ${sizeMB} MB，在编辑器中打开可能会卡顿。是否继续？`,
+          okText: '继续打开',
+          cancelText: '取消',
+          onOk: () => resolve(true),
+          onCancel: () => resolve(false),
+        });
+      });
+      if (!confirmed) return;
+    }
+
     setEditorVisible(true);
     setEditorPath(filePath);
     setEditorFilename(record.filename);
     setEditorContent('');
     setEditorLoading(true);
+
+    // Large file flag: skip Prism highlighting to avoid UI freeze
+    const lineEstimate = record.size / 40; // rough avg 40 bytes per line
+    setEditorLargeFile(lineEstimate > 3000);
+
     try {
-      const content = await window.sshBridge.sftpReadFile(serverId, filePath);
-      setEditorContent(content);
+      // Check cache first
+      const cached = editorCacheRef.current.get(filePath);
+      if (cached !== undefined) {
+        setEditorContent(cached);
+      } else {
+        const content = await window.sshBridge.sftpReadFile(serverId, filePath);
+        editorCacheRef.current.set(filePath, content);
+        // Evict oldest entries if cache grows too large (keep last 10 files)
+        if (editorCacheRef.current.size > 10) {
+          const firstKey = editorCacheRef.current.keys().next().value;
+          if (firstKey) editorCacheRef.current.delete(firstKey);
+        }
+        setEditorContent(content);
+      }
     } catch (err: any) {
       message.error('读取文件失败: ' + err.message);
       setEditorVisible(false);
@@ -1371,6 +1473,8 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
     setEditorSaving(true);
     try {
       await window.sshBridge.sftpWriteFile(serverId, editorPath, editorContent);
+      // Update cache with new content
+      editorCacheRef.current.set(editorPath, editorContent);
       message.success(`文件已保存: ${editorFilename}`);
       loadRemoteFiles();
     } catch (err: any) {
@@ -1395,18 +1499,47 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
 
   const handleRemoteDrop = async (e: React.DragEvent) => {
     e.preventDefault();
-    try {
-      const data = JSON.parse(e.dataTransfer.getData('text/plain'));
-      if (data.side === 'local') {
-        const files: { path: string; isDirectory: boolean; filename: string }[] = data.files || [{ path: data.path, isDirectory: data.isDirectory, filename: data.filename }];
-        // Folders are processed serially; files are uploaded concurrently (up to MAX_CONCURRENT_TRANSFERS)
-        const folderTasks = files.filter((f) => f.isDirectory).map((f) => () => uploadFolderToRemote(f.path));
-        const fileTasks = files.filter((f) => !f.isDirectory).map((f) => () => uploadFileToRemote(f.path));
-        if (folderTasks.length > 0) await runConcurrent(folderTasks, 1);
-        if (fileTasks.length > 0) await runConcurrent(fileTasks, MAX_CONCURRENT_TRANSFERS);
-        loadRemoteFiles();
+    // 1. Try internal drag (local -> remote)
+    const textData = e.dataTransfer.getData('text/plain');
+    if (textData) {
+      try {
+        const data = JSON.parse(textData);
+        if (data.side === 'local') {
+          const files: { path: string; isDirectory: boolean; filename: string }[] = data.files || [{ path: data.path, isDirectory: data.isDirectory, filename: data.filename }];
+          const folderTasks = files.filter((f) => f.isDirectory).map((f) => () => uploadFolderToRemote(f.path));
+          const fileTasks = files.filter((f) => !f.isDirectory).map((f) => () => uploadFileToRemote(f.path));
+          if (folderTasks.length > 0) await runConcurrent(folderTasks, 1);
+          if (fileTasks.length > 0) await runConcurrent(fileTasks, MAX_CONCURRENT_TRANSFERS);
+          loadRemoteFiles();
+          return;
+        }
+      } catch { /* not JSON, fall through to external file handling */ }
+    }
+
+    // 2. Handle external file drop (from Finder/Desktop/etc.)
+    const dtFiles = e.dataTransfer.files;
+    const externalPaths: { path: string; isDirectory: boolean }[] = [];
+    if (dtFiles && dtFiles.length > 0) {
+      for (let i = 0; i < dtFiles.length; i++) {
+        const file = dtFiles[i];
+        // Electron 32+: use webUtils.getPathForFile() exposed via preload
+        const filePath = window.sshBridge.getPathForFile(file);
+        if (filePath) {
+          // Detect directory via webkitGetAsEntry (available on items)
+          const item = e.dataTransfer.items?.[i];
+          const entry = item?.webkitGetAsEntry?.();
+          externalPaths.push({ path: filePath, isDirectory: entry?.isDirectory ?? false });
+        }
       }
-    } catch { /* ignore */ }
+    }
+
+    if (externalPaths.length > 0) {
+      const folderTasks = externalPaths.filter((f) => f.isDirectory).map((f) => () => uploadFolderToRemote(f.path));
+      const fileTasks = externalPaths.filter((f) => !f.isDirectory).map((f) => () => uploadFileToRemote(f.path));
+      if (folderTasks.length > 0) await runConcurrent(folderTasks, 1);
+      if (fileTasks.length > 0) await runConcurrent(fileTasks, MAX_CONCURRENT_TRANSFERS);
+      loadRemoteFiles();
+    }
   };
 
   const handleRemoteDragStart = (e: React.DragEvent, record: FileInfo) => {
@@ -1423,8 +1556,10 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
 
   const handleLocalDrop = async (e: React.DragEvent) => {
     e.preventDefault();
+    const textData = e.dataTransfer.getData('text/plain');
+    if (!textData) return; // No external download support
     try {
-      const data = JSON.parse(e.dataTransfer.getData('text/plain'));
+      const data = JSON.parse(textData);
       if (data.side === 'remote') {
         const files: { filename: string; isDirectory: boolean }[] = data.files || [{ filename: data.filename, isDirectory: data.isDirectory }];
         const folderTasks = files.filter((f) => f.isDirectory).map((f) => () => downloadFolderToLocal({ filename: f.filename, isDirectory: true } as FileInfo));
@@ -1437,6 +1572,16 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
   };
 
   const handleDragOver = (e: React.DragEvent) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; };
+  const handleRemoteDragEnter = (e: React.DragEvent) => { e.preventDefault(); setRemoteDragOver(true); };
+  const handleRemoteDragLeave = (e: React.DragEvent) => {
+    // Only set false if leaving the panel (not entering a child)
+    const rect = e.currentTarget.getBoundingClientRect();
+    const { clientX, clientY } = e;
+    if (clientX <= rect.left || clientX >= rect.right || clientY <= rect.top || clientY >= rect.bottom) {
+      setRemoteDragOver(false);
+    }
+  };
+  const handleRemoteDropEnd = (e: React.DragEvent) => { setRemoteDragOver(false); handleRemoteDrop(e); };
 
   // ===== Button handlers =====
   const handleUploadButton = async () => {
@@ -1670,6 +1815,30 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
       } as any),
     },
     {
+      title: '权限', key: 'permissions', width: remoteColWidths.permissions,
+      render: (_: any, record: FileInfo & { isParent?: boolean }) => {
+        if (record.isParent) return '-';
+        const { permissions } = parseLongname(record.longname);
+        return <code style={{ fontSize: 11, color: '#a0a0a0' }}>{permissions}</code>;
+      },
+      onHeaderCell: () => ({
+        width: remoteColWidths.permissions,
+        onResize: (w: number) => setRemoteColWidths((p) => ({ ...p, permissions: w })),
+      } as any),
+    },
+    {
+      title: '所有者/组', key: 'ownerGroup', width: remoteColWidths.ownerGroup,
+      render: (_: any, record: FileInfo & { isParent?: boolean }) => {
+        if (record.isParent) return '-';
+        const { ownerGroup } = parseLongname(record.longname);
+        return <span style={{ fontSize: 12 }}>{ownerGroup}</span>;
+      },
+      onHeaderCell: () => ({
+        width: remoteColWidths.ownerGroup,
+        onResize: (w: number) => setRemoteColWidths((p) => ({ ...p, ownerGroup: w })),
+      } as any),
+    },
+    {
       title: '操作', key: 'actions', width: remoteColWidths.actions,
       render: (_: any, record: FileInfo & { isParent?: boolean }) => {
         if (record.isParent) return null;
@@ -1685,6 +1854,17 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
             {record.isDirectory && (
               <Tooltip title="下载文件夹"><Button type="text" size="small" icon={<DownloadOutlined />} onClick={() => downloadFolderToLocal(record)} /></Tooltip>
             )}
+            <Tooltip title="权限设置">
+              <Button
+                type="text"
+                size="small"
+                icon={<LockOutlined />}
+                onClick={() => {
+                  const filePath = remotePath.endsWith('/') ? remotePath + record.filename : remotePath + '/' + record.filename;
+                  setPermissionModal({ visible: true, filename: record.filename, remotePath: filePath });
+                }}
+              />
+            </Tooltip>
             <Popconfirm title={`确定删除 ${record.filename}？`} onConfirm={() => handleDeleteRemote(record)}>
               <Button type="text" size="small" danger icon={<DeleteOutlined />} />
             </Popconfirm>
@@ -1708,77 +1888,15 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
       {/* Transfer Queue Panel */}
       {transferTasks.length > 0 && (
-        <div style={{ borderBottom: `2px solid ${token.colorPrimary}`, background: token.colorBgLayout }}>
-          <div style={{ padding: '4px 12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', background: transferQueueVisible ? token.colorPrimaryBg : token.colorBgLayout }}
-            onClick={() => setTransferQueueVisible(!transferQueueVisible)}>
-            <Space size={4} wrap>
-              <SyncOutlined spin={transferTasks.some(t => t.status === 'transferring')} />
-              <Text strong style={{ fontSize: 13 }}>传输队列</Text>
-              {transferTasks.some(t => t.type !== 'delete' && t.status === 'transferring') && (
-                <Tag color="blue">{transferTasks.filter(t => t.type !== 'delete' && t.status === 'transferring').length} 传输中</Tag>
-              )}
-              {transferTasks.some(t => t.type === 'delete' && t.status === 'transferring') && (
-                <Tag color="orange">{transferTasks.filter(t => t.type === 'delete' && t.status === 'transferring').length} 删除中</Tag>
-              )}
-              {transferTasks.some(t => t.type === 'delete' && t.status === 'pending') && (
-                <Tag color="default">{transferTasks.filter(t => t.type === 'delete' && t.status === 'pending').length} 待删除</Tag>
-              )}
-              <Tag color="green">{transferTasks.filter(t => t.status === 'completed').length} 完成</Tag>
-              {transferTasks.some(t => t.status === 'failed') && <Tag color="red">{transferTasks.filter(t => t.status === 'failed').length} 失败</Tag>}
-              {transferTasks.some(t => t.status === 'skipped') && <Tag color="default">{transferTasks.filter(t => t.status === 'skipped').length} 跳过</Tag>}
-              {transferTasks.some(t => t.status === 'cancelled') && <Tag color="warning">{transferTasks.filter(t => t.status === 'cancelled').length} 已取消</Tag>}
-            </Space>
-            <Space size={4}>
-              {transferTasks.some(t => t.type !== 'delete' && t.status === 'transferring') && (
-                <Button size="small" type="text" danger onClick={(e) => { e.stopPropagation(); transferTasks.filter(t => t.type !== 'delete' && t.status === 'transferring').forEach(t => cancelTransferTask(t.id)); }}>取消传输</Button>
-              )}
-              {transferTasks.some(t => t.type === 'delete' && (t.status === 'transferring' || t.status === 'pending')) && (
-                <Button size="small" type="text" danger onClick={(e) => { e.stopPropagation(); transferTasks.filter(t => t.type === 'delete' && (t.status === 'transferring' || t.status === 'pending')).forEach(t => cancelDeleteTask(t.id)); }}>取消删除</Button>
-              )}
-              <Button size="small" type="text" onClick={(e) => { e.stopPropagation(); setTransferTasks([]); setTransferQueueVisible(false); }} danger>清空</Button>
-            </Space>
-          </div>
-          {transferQueueVisible && (
-            <div style={{ maxHeight: 180, overflow: 'auto', padding: '4px 8px' }}>
-              {transferTasks.map((task) => (
-                <div key={task.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 4px', borderBottom: `1px solid ${token.colorBorderSecondary}`, fontSize: 12 }}>
-                  {task.type === 'upload' && <UploadOutlined style={{ color: token.colorSuccess }} />}
-                  {task.type === 'download' && <DownloadOutlined style={{ color: token.colorPrimary }} />}
-                  {task.type === 'delete' && <DeleteOutlined style={{ color: token.colorError }} />}
-                  <Text style={{ fontSize: 12, flexShrink: 0, maxWidth: 200 }} ellipsis={{ tooltip: task.filename }}>{task.filename}</Text>
-                  <div style={{ flex: 1, minWidth: 80 }}>
-                    {task.status === 'transferring' && <Progress percent={task.progress} size="small" strokeColor={task.type === 'delete' ? token.colorError : token.colorPrimary} />}
-                  </div>
-                  <Space size={4} style={{ flexShrink: 0 }}>
-                    {task.type !== 'delete' && task.transferred > 0 && task.totalSize > 0 && <Text type="secondary" style={{ fontSize: 11 }}>{formatSize(task.transferred)}/{formatSize(task.totalSize)}</Text>}
-                    {task.type === 'delete' && task.status === 'transferring' && <Text type="secondary" style={{ fontSize: 11 }}>{task.isDirectory ? '文件夹' : '文件'}</Text>}
-                    {task.status === 'pending' && <Tag icon={<PauseCircleOutlined />} color="default">等待</Tag>}
-                    {task.status === 'transferring' && (
-                      <>
-                        <Tag icon={<LoadingOutlined />} color={task.type === 'delete' ? 'warning' : 'processing'}>
-                          {task.type === 'delete' ? '删除中' : '传输中'}
-                        </Tag>
-                        <Tooltip title={task.type === 'delete' ? '取消删除' : '取消传输'}>
-                          <Button
-                            size="small"
-                            type="text"
-                            danger
-                            icon={<CloseCircleOutlined />}
-                            onClick={() => task.type === 'delete' ? cancelDeleteTask(task.id) : cancelTransferTask(task.id)}
-                          />
-                        </Tooltip>
-                      </>
-                    )}
-                    {task.status === 'completed' && <Tag icon={<CheckCircleOutlined />} color="success">完成</Tag>}
-                    {task.status === 'failed' && <Tooltip title={task.error}><Tag icon={<CloseCircleOutlined />} color="error">失败</Tag></Tooltip>}
-                    {task.status === 'skipped' && <Tag icon={<CloseCircleOutlined />} color="default">已跳过</Tag>}
-                    {task.status === 'cancelled' && <Tag color="warning">已取消</Tag>}
-                  </Space>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <TransferQueue
+          tasks={transferTasks}
+          visible={transferQueueVisible}
+          onToggleVisible={() => setTransferQueueVisible(!transferQueueVisible)}
+          onCancelTransfer={cancelTransferTask}
+          onCancelDelete={cancelDeleteTask}
+          onRetry={retryTransferTask}
+          onClearAll={() => { setTransferTasks([]); setTransferQueueVisible(false); }}
+        />
       )}
 
       <div ref={containerRef} style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
@@ -1818,6 +1936,15 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
             >
               <Input size="small" prefix={<HomeOutlined />} />
             </AutoComplete>
+            <Input
+              size="small"
+              allowClear
+              placeholder="过滤当前目录文件..."
+              prefix={<SearchOutlined style={{ color: '#8c8c8c' }} />}
+              value={localSearch}
+              onChange={(e) => setLocalSearch(e.target.value)}
+              style={{ marginTop: 4 }}
+            />
           </div>
           <div style={{ height: treeHeight, overflow: 'auto', padding: '4px 0' }}>
             {localTreeData.length > 0 ? (
@@ -1853,6 +1980,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
               loading={localLoading}
               scroll={{ x: '100%', y: tableScrollY }}
               onChange={handleLocalTableChange}
+              virtual={localFilesWithParent.length > 200}
               rowSelection={{
                 selectedRowKeys: selectedLocalKeys,
                 onChange: (keys) => setSelectedLocalKeys(keys as React.Key[]),
@@ -1884,8 +2012,37 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
         </div>
 
         {/* ===== REMOTE PANEL ===== */}
-        <div style={{ width: `${(1 - leftRatio) * 100}%`, display: 'flex', flexDirection: 'column', minWidth: 0 }}
-          onDrop={handleRemoteDrop} onDragOver={handleDragOver}>
+        <div
+          style={{
+            width: `${(1 - leftRatio) * 100}%`,
+            display: 'flex',
+            flexDirection: 'column',
+            minWidth: 0,
+            position: 'relative',
+            transition: 'box-shadow 0.2s',
+            ...(remoteDragOver ? { boxShadow: `inset 0 0 0 2px ${token.colorPrimary}` } : {}),
+          }}
+          onDrop={handleRemoteDropEnd}
+          onDragOver={handleDragOver}
+          onDragEnter={handleRemoteDragEnter}
+          onDragLeave={handleRemoteDragLeave}
+        >
+          {remoteDragOver && (
+            <div style={{
+              position: 'absolute', inset: 0, zIndex: 100,
+              background: `${token.colorPrimary}15`,
+              display: 'flex', alignItems: 'center', justifyContent: 'center',
+              pointerEvents: 'none',
+            }}>
+              <div style={{
+                padding: '12px 24px', borderRadius: 8,
+                background: token.colorBgContainer, border: `2px dashed ${token.colorPrimary}`,
+                color: token.colorPrimary, fontWeight: 600, fontSize: 14,
+              }}>
+                松开以上传文件/文件夹
+              </div>
+            </div>
+          )}
           <div style={{ padding: '6px 8px', borderBottom: `1px solid ${token.colorBorderSecondary}`, background: token.colorBgLayout }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 4 }}>
               <Text strong style={{ fontSize: 13, whiteSpace: 'nowrap' }}>远程文件</Text>
@@ -1920,6 +2077,15 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
             >
               <Input size="small" prefix={<HomeOutlined />} />
             </AutoComplete>
+            <Input
+              size="small"
+              allowClear
+              placeholder="过滤当前目录文件..."
+              prefix={<SearchOutlined style={{ color: '#8c8c8c' }} />}
+              value={remoteSearch}
+              onChange={(e) => setRemoteSearch(e.target.value)}
+              style={{ marginTop: 4 }}
+            />
           </div>
           <div style={{ height: treeHeight, overflow: 'auto', padding: '4px 0' }}>
             {remoteTreeData.length > 0 ? (
@@ -1955,6 +2121,7 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
               loading={remoteLoading}
               scroll={{ x: '100%', y: tableScrollY }}
               onChange={handleRemoteTableChange}
+              virtual={remoteFilesWithParent.length > 200}
               rowSelection={{
                 selectedRowKeys: selectedRemoteKeys,
                 onChange: (keys) => setSelectedRemoteKeys(keys as React.Key[]),
@@ -1998,31 +2165,18 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
       </Modal>
 
       {/* Duplicate file modal */}
-      <Modal
-        title={
-          <Space>
-            <CloseCircleOutlined style={{ color: '#faad14' }} />
-            <span>文件已存在</span>
-          </Space>
-        }
-        open={duplicateModal.visible}
-        onCancel={() => { setDuplicateModal((s) => ({ ...s, visible: false })); }}
-        footer={[
-          <Button key="skip" onClick={duplicateModal.onSkip}>跳过</Button>,
-          <Button key="resume" type="primary" onClick={duplicateModal.onResume}>断点续传</Button>,
-          <Button key="overwrite" danger onClick={duplicateModal.onOverwrite}>覆盖</Button>,
-        ]}
-      >
-        <div>
-          <p>目标位置已存在文件: <Text strong>{duplicateModal.filename}</Text></p>
-          <p>请选择操作:</p>
-          <ul style={{ paddingLeft: 20 }}>
-            <li><Text strong>跳过</Text> - 不传输此文件</li>
-            <li><Text strong>断点续传</Text> - 从已传输部分继续</li>
-            <li><Text strong>覆盖</Text> - 删除原文件重新传输</li>
-          </ul>
-        </div>
-      </Modal>
+      <DuplicateFileModal
+        state={duplicateModal}
+        onClose={() => setDuplicateModal((s) => ({ ...s, visible: false }))}
+      />
+
+      {/* Permission modal (chmod/chown) */}
+      <PermissionModal
+        state={permissionModal}
+        serverId={serverId}
+        onClose={() => setPermissionModal((s) => ({ ...s, visible: false }))}
+        onUpdated={loadRemoteFiles}
+      />
 
       {/* Rename modal */}
       <Modal
@@ -2060,12 +2214,14 @@ const FileExplorer: React.FC<FileExplorerProps> = ({ serverId }) => {
         width="80%"
         style={{ top: 20 }}
       >
-        <div style={{ background: '#1e1e2e', borderRadius: 6, overflow: 'hidden' }}>
+        <div style={{ background: '#1e1e2e', borderRadius: 6, overflow: 'hidden', height: '70vh' }}>
           <CodeEditor
             value={editorContent}
             onChange={setEditorContent}
             language={editorFilename}
             readOnly={editorLoading}
+            skipHighlight={editorLargeFile}
+            fillParent
             placeholder={editorLoading ? '加载中...' : '在此输入内容...'}
             onKeyDown={(e) => {
               // Ctrl+S / Cmd+S to save

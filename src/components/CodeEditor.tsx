@@ -98,6 +98,10 @@ interface CodeEditorProps {
   onKeyDown?: (e: React.KeyboardEvent) => void;
   minLines?: number;
   maxLines?: number;
+  /** Skip Prism syntax highlighting for large files to avoid UI freeze */
+  skipHighlight?: boolean;
+  /** When true, editor fills 100% of its parent container height */
+  fillParent?: boolean;
 }
 
 const CodeEditor: React.FC<CodeEditorProps> = ({
@@ -109,6 +113,8 @@ const CodeEditor: React.FC<CodeEditorProps> = ({
   onKeyDown,
   minLines = 20,
   maxLines = 40,
+  skipHighlight = false,
+  fillParent = false,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const preRef = useRef<HTMLPreElement>(null);
@@ -121,15 +127,18 @@ const CodeEditor: React.FC<CodeEditorProps> = ({
   }, [language]);
 
   const highlightedHtml = useMemo(() => {
-    if (!value || !prismLang) return value || '';
+    if (!value) return '';
+    // Skip Prism for large files — render as plain text to avoid UI freeze
+    if (skipHighlight) return value;
+    if (!prismLang) return value;
     try {
       const grammar = Prism.languages[prismLang];
       if (grammar) {
         return Prism.highlight(value, grammar, prismLang);
       }
     } catch { /* ignore */ }
-    return value || '';
-  }, [value, prismLang]);
+    return value;
+  }, [value, prismLang, skipHighlight]);
 
   // Sync scroll
   const handleScroll = useCallback(() => {
@@ -156,12 +165,13 @@ const CodeEditor: React.FC<CodeEditorProps> = ({
     onKeyDown?.(e);
   }, [value, onChange, readOnly, onKeyDown]);
 
-  // Compute height based on content lines
+  // Compute height based on content lines, capped to prevent browser crashes on huge files
   const computedStyle = useMemo(() => {
     const lineCount = (value || '').split('\n').length;
     const minPx = minLines * 22 + 8;
     const maxPx = maxLines * 22 + 8;
-    const contentPx = lineCount * 22 + 8;
+    // Cap height at 600px regardless of line count (use scroll instead)
+    const contentPx = Math.min(lineCount * 22 + 8, 600);
     return {
       minHeight: minPx,
       maxHeight: maxPx,
@@ -213,8 +223,12 @@ const CodeEditor: React.FC<CodeEditorProps> = ({
     zIndex: 1,
   };
 
+  const rootStyle: React.CSSProperties = fillParent
+    ? { position: 'relative', height: '100%', width: '100%' }
+    : { position: 'relative', height: computedStyle.height, maxHeight: computedStyle.maxHeight, minHeight: computedStyle.minHeight };
+
   return (
-    <div style={{ position: 'relative', height: computedStyle.height, maxHeight: computedStyle.maxHeight, minHeight: computedStyle.minHeight }}>
+    <div style={rootStyle}>
       <pre ref={preRef} style={preStyle} aria-hidden="true">
         <code
           className={prismLang ? `language-${prismLang}` : ''}

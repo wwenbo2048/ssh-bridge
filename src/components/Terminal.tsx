@@ -17,6 +17,7 @@ import {
   FileTextOutlined,
   PushpinOutlined,
   PushpinFilled,
+  ReloadOutlined,
 } from '@ant-design/icons';
 import 'xterm/css/xterm.css';
 
@@ -91,6 +92,9 @@ const Terminal: React.FC<TerminalProps> = ({ tabId, serverId }) => {
   const xtermRef = useRef<XTerm | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
   const shellOpenRef = useRef(false);
+  const [shellClosed, setShellClosed] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const reconnectFnRef = useRef<(() => void) | null>(null);
   const [customCmd, setCustomCmd] = useState('');
   const [customCmds, setCustomCmds] = useState<string[]>([]);
 
@@ -129,6 +133,28 @@ const Terminal: React.FC<TerminalProps> = ({ tabId, serverId }) => {
     // Send the command to shell; the shell will echo it back naturally
     window.sshBridge.shellInput(tabId, cmd + '\r');
   };
+
+  // Reconnect shell after disconnect
+  const reconnectShell = async () => {
+    if (!xtermRef.current || !fitAddonRef.current || reconnecting) return;
+    setReconnecting(true);
+    const term = xtermRef.current;
+    term.writeln('\r\n\x1b[36m[正在重连...]\x1b[0m');
+    try {
+      const { cols, rows } = term;
+      await window.sshBridge.openShell(tabId, serverId, cols, rows);
+      shellOpenRef.current = true;
+      setShellClosed(false);
+      term.writeln('\x1b[32m[重连成功]\x1b[0m\r\n');
+    } catch (err: any) {
+      term.writeln(`\x1b[31m[重连失败: ${err.message}]\x1b[0m`);
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
+  // Keep ref in sync so useEffect's onData can trigger reconnect
+  reconnectFnRef.current = reconnectShell;
 
   // Copy selection to clipboard
   const copySelection = () => {
@@ -314,6 +340,7 @@ const Terminal: React.FC<TerminalProps> = ({ tabId, serverId }) => {
       cursorBlink: true,
       fontSize: 14,
       fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+      scrollback: 5000, // Limit scrollback to prevent memory bloat on large output
       theme: {
         background: '#1e1e1e',
         foreground: '#d4d4d4',
@@ -339,11 +366,12 @@ const Terminal: React.FC<TerminalProps> = ({ tabId, serverId }) => {
     let lastRows = term.rows;
 
     // Open shell AFTER fit, so correct cols/rows are sent
-    const openShell = async () => {
+    const openShellInternal = async () => {
       try {
         const { cols, rows } = term;
         await window.sshBridge.openShell(tabId, serverId, cols, rows);
         shellOpenRef.current = true;
+        setShellClosed(false);
         lastCols = cols;
         lastRows = rows;
       } catch (err) {
@@ -351,26 +379,46 @@ const Terminal: React.FC<TerminalProps> = ({ tabId, serverId }) => {
       }
     };
 
-    openShell();
+    openShellInternal();
+
+    // Output buffer with batching: collect rapid data chunks and flush in a single
+    // rAF to avoid excessive reflows when commands produce large output (e.g. cat).
+    let outputBuffer = '';
+    let flushScheduled = false;
+    const flushOutput = () => {
+      flushScheduled = false;
+      if (outputBuffer) {
+        term.write(outputBuffer);
+        outputBuffer = '';
+      }
+    };
 
     // Listen for shell data
     const unsubData = window.sshBridge.onShellData((data) => {
       if (data.tabId === tabId) {
-        term.write(data.data);
+        outputBuffer += data.data;
+        if (!flushScheduled) {
+          flushScheduled = true;
+          requestAnimationFrame(flushOutput);
+        }
       }
     });
 
     const unsubClose = window.sshBridge.onShellClose((data) => {
       if (data.tabId === tabId) {
-        term.writeln('\r\n[Shell closed]');
+        term.writeln('\r\n\x1b[33m[Shell closed — 点击右上角"重连"按钮恢复]\x1b[0m');
         shellOpenRef.current = false;
+        setShellClosed(true);
       }
     });
 
-    // Send input to shell
+    // Send input to shell; auto-reconnect if shell was closed
     term.onData((data) => {
       if (shellOpenRef.current) {
         window.sshBridge.shellInput(tabId, data);
+      } else if (data === '\r') {
+        // User pressed Enter on a closed shell — auto-reconnect
+        reconnectFnRef.current?.();
       }
     });
 
@@ -439,6 +487,8 @@ const Terminal: React.FC<TerminalProps> = ({ tabId, serverId }) => {
       if (resizeTimer) clearTimeout(resizeTimer);
       if (fitTimer) clearTimeout(fitTimer);
       resizeObserver.disconnect();
+      // Flush any remaining buffered output before disposing
+      if (flushScheduled) flushOutput();
       unsubData();
       unsubClose();
       if (shellOpenRef.current) {
@@ -527,6 +577,21 @@ const Terminal: React.FC<TerminalProps> = ({ tabId, serverId }) => {
         </Tooltip>
 
         <div style={{ flex: 1 }} />
+
+        {shellClosed && (
+          <Tooltip title={reconnecting ? '重连中...' : '重新连接终端'}>
+            <Button
+              size="small"
+              type="primary"
+              danger
+              icon={<ReloadOutlined spin={reconnecting} />}
+              onClick={reconnectShell}
+              loading={reconnecting}
+            >
+              重连
+            </Button>
+          </Tooltip>
+        )}
 
         <Tooltip title="复制选中内容 (Ctrl+Shift+C)">
           <Button size="small" icon={<CopyOutlined />} onClick={copySelection}

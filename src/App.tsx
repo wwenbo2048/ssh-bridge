@@ -29,7 +29,7 @@ const darkColors = {
 };
 
 const App: React.FC = () => {
-  const { loadServers, saveServer, activeServerId, activeTabId, activeTab, setActiveTab, servers, openTabs, closeServerTab, switchToTab } = useServerStore();
+  const { loadServers, saveServer, activeServerId, activeTabId, activeTab, setActiveTab, servers, openTabs, closeServerTab, switchToTab, setConnectionStatus } = useServerStore();
 
   const [formVisible, setFormVisible] = useState(false);
   const [editingServer, setEditingServer] = useState<ServerConfig | null>(null);
@@ -45,29 +45,33 @@ const App: React.FC = () => {
     document.body.classList.add('dark-theme');
   }, []);
 
-  // SSH disconnect / reconnect notifications
+  // SSH disconnect / reconnect notifications — also sync connectionStatus in store
   useEffect(() => {
     const unsubDisconnect = window.sshBridge.onSshDisconnected(({ serverId, reason }) => {
       const srv = servers.find((s) => s.id === serverId);
       const name = srv?.name || serverId;
       message.error(`${name} 连接已断开: ${reason}`);
+      setConnectionStatus(serverId, 'disconnected');
     });
     const unsubReconnect = window.sshBridge.onSshReconnectStatus(({ serverId, status }) => {
       const srv = servers.find((s) => s.id === serverId);
       const name = srv?.name || serverId;
       if (status === 'reconnecting') {
         message.warning(`${name} 连接断开，正在重连...`);
+        setConnectionStatus(serverId, 'connecting');
       } else if (status === 'reconnected') {
         message.success(`${name} 重连成功`);
+        setConnectionStatus(serverId, 'connected');
       } else if (status === 'failed') {
         message.error(`${name} 重连失败，请重新连接`);
+        setConnectionStatus(serverId, 'disconnected');
       }
     });
     return () => {
       unsubDisconnect();
       unsubReconnect();
     };
-  }, [servers]);
+  }, [servers, setConnectionStatus]);
 
   const handleAddServer = () => {
     setEditingServer(null);
@@ -226,6 +230,7 @@ const App: React.FC = () => {
         <ServerForm
           open={formVisible}
           server={editingServer}
+          existingGroups={Array.from(new Set(servers.map((s) => s.group).filter(Boolean) as string[]))}
           onClose={() => {
             setFormVisible(false);
             setEditingServer(null);
